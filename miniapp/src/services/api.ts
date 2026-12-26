@@ -1,6 +1,9 @@
 import Taro from '@tarojs/taro';
 
-const BASE_URL = 'https://api.example.invalid'; // 部署时替换为真实后端 HTTPS 域名
+declare const process: { env: Record<string, string | undefined> };
+
+// 构建时注入：TARO_APP_API_BASE_URL=https://api.your-domain.com npm run build:weapp
+const BASE_URL = (process.env.TARO_APP_API_BASE_URL || 'https://api.example.invalid').replace(/\/$/, '');
 
 export async function request<T>(
   path: string,

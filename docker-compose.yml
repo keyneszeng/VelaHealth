@@ -1,27 +1,6 @@
+# 单机云服务器部署（SQLite 持久化卷版）
+# 使用前：cp .env.example .env，并填入 ORDER_SIGN_SECRET、INTERNAL_AI_API_KEY、微信凭证等真实值
 services:
-  postgres:
-    image: pgvector/pgvector:pg16
-    container_name: vela-health-postgres
-    environment:
-      POSTGRES_DB: health_c
-      POSTGRES_USER: health_c
-      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}"
-    # 安全加固：不直接暴露到宿主机公网接口，仅 Docker 内网可达
-    volumes:
-      - ./db/schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
-      - pgdata:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U health_c"]
-      interval: 5s
-      timeout: 5s
-      retries: 10
-
-  redis:
-    image: redis:7-alpine
-    container_name: vela-health-redis
-    # 安全加固：开启密码认证，不暴露宿主机端口
-    command: ["sh", "-c", "redis-server --appendonly yes --requirepass \"${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}\""]
-
   # 本地部署 Qwen 推理服务（默认走 GPU profile，按需启动：docker compose --profile local-ai up -d）
   qwen:
     image: vllm/vllm-openai:latest
@@ -36,12 +15,14 @@ services:
       - auto
     volumes:
       - model_cache:/root/.cache/huggingface
+    restart: unless-stopped
 
   # 可选备选：PaddleOCR 独立服务（仅在 OCR_MODE=local_paddleocr 时启动：docker compose --profile paddle-ocr up -d）
   paddleocr:
     image: paddlepaddle/paddleocr:latest
     container_name: vela-health-paddleocr
     profiles: ["paddle-ocr"]
+    restart: unless-stopped
 
   ai_service:
     build:
@@ -60,28 +41,28 @@ services:
       OCR_MODE: local_rapidocr
       OCR_SERVICE_URL: http://paddleocr:8866/predict/ocr_system
     # 安全硬隔离：仅内网可达、不挂载数据库凭证，无权直写主业务库
+    restart: unless-stopped
 
   backend:
     build:
       context: .
       dockerfile: Dockerfile.backend
     container_name: vela-health-backend
-    # 启动前请先复制 .env.example 为 .env 并填入真实密钥
     env_file:
       - .env
     environment:
       AI_SERVICE_URL: http://ai_service:8001
-    # 仅绑定本地回环接口，建议前置 Nginx/反代统一终结 HTTPS (443)
+      HEALTH_C_DB_PATH: /data/health_c.db
+    # 仅绑定本地回环接口，由前置 Nginx 终结 HTTPS 并反代 /api/
     ports:
       - "127.0.0.1:8000:8000"
+    volumes:
+      # 关键：SQLite 数据库落在命名卷，容器重建/升级镜像不丢数据
+      - health_data:/data
     depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_started
-      ai_service:
-        condition: service_started
+      - ai_service
+    restart: unless-stopped
 
 volumes:
-  pgdata:
+  health_data:
   model_cache:

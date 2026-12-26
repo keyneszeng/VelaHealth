@@ -6,7 +6,8 @@
 
 ```text
 vela-health/
-├── docker-compose.yml            # PostgreSQL(pgvector) + Redis + 本地 Qwen + 可选 PaddleOCR + 双服务
+├── docker-compose.yml            # SQLite 持久化卷 + 双服务 + 本地 Qwen + 可选 PaddleOCR
+├── deploy/nginx.conf             # 单机 HTTPS 反代模板（API + 运营后台）
 ├── .env.example                  # 环境变量配置模板
 ├── requirements.txt              # Python 生产依赖
 ├── db/
@@ -71,3 +72,33 @@ cd admin-web && npm install && npm run dev
 # 4. 本地开发构建微信小程序
 cd miniapp && npm install && npm run build:weapp
 ```
+
+## 云服务器单机部署（SQLite 持久化卷）
+
+当前业务后端使用 SQLite，数据库位于命名卷 `health_data` 的 `/data/health_c.db`，容器重建或升级镜像不会丢数据。OTP 冷却、防暴破锁、C4 会话锁、C6a 频控使用进程内内存存储，**仅支持单副本 backend**；如需多副本扩容，须先改造为 Redis + PostgreSQL。
+
+1. **准备**：域名备案、云服务器（启用本地 Qwen 需 GPU 机型）、开放 80/443 端口；`.env` 中的密钥用 `openssl rand -hex 32` 生成，并配置 `WECHAT_APP_ID` / `WECHAT_APP_SECRET`。
+2. **启动服务**：
+   ```bash
+   cp .env.example .env   # 填入真实密钥与微信凭证
+   docker compose --profile local-ai up -d --build
+   ```
+   backend 仅绑定 `127.0.0.1:8000`，由 Nginx 统一终结 HTTPS。
+3. **部署运营后台**：
+   ```bash
+   cd admin-web && npm install && npm run build
+   sudo mkdir -p /var/www/vela-admin && sudo cp -r dist/* /var/www/vela-admin/
+   ```
+4. **配置 HTTPS 反代**：复制 `deploy/nginx.conf` 到 `/etc/nginx/conf.d/vela-health.conf`，替换域名与证书路径，用 certbot 申请证书并重载 Nginx。
+5. **构建小程序**：构建时注入真实 HTTPS 域名，并在微信公众平台配置为服务器合法域名：
+   ```bash
+   cd miniapp && npm install
+   TARO_APP_API_BASE_URL=https://api.your-domain.com npm run build:weapp
+   ```
+   运营后台域名（如 `https://admin.example.com`）需写入 `.env` 的 `CORS_ALLOW_ORIGINS`。
+6. **数据备份**：定期备份命名卷，例如
+   ```bash
+   docker run --rm -v vela-health_health_data:/data -v "$(pwd)/backup:/backup" \
+     busybox tar czf /backup/health_c-$(date +%F).tar.gz /data/health_c.db
+   ```
+
