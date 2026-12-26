@@ -493,7 +493,10 @@ def init_db(db_path: str = DEFAULT_DB_PATH) -> None:
 
     import hashlib
     def _pw_hash(pw: str) -> str:
-        return hashlib.pbkdf2_hmac("sha256", pw.encode("utf-8"), b"health-c-admin-salt-v1", 100000).hex()
+        import secrets as _secrets
+        salt = _secrets.token_bytes(16)
+        digest = hashlib.pbkdf2_hmac("sha256", pw.encode("utf-8"), salt, 100000).hex()
+        return f"pbkdf2_sha256${salt.hex()}${digest}"
 
     admins = [
         ("adm_super", "super_admin", _pw_hash("Admin@2026!"), "SUPER_ADMIN", None, "ACTIVE", "2026-12-25T00:00:00Z"),

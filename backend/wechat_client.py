@@ -7,11 +7,27 @@
 from __future__ import annotations
 
 import os
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 import httpx
 
 WECHAT_API_BASE = "https://api.weixin.qq.com"
+_shared_client: Optional[httpx.AsyncClient] = None
+
+
+def _get_client() -> httpx.AsyncClient:
+    global _shared_client
+    if _shared_client is None or _shared_client.is_closed:
+        _shared_client = httpx.AsyncClient(
+            timeout=8.0,
+            limits=httpx.Limits(max_connections=50, max_keepalive_connections=20),
+        )
+    return _shared_client
+
+
+async def aclose() -> None:
+    if _shared_client is not None and not _shared_client.is_closed:
+        await _shared_client.aclose()
 
 
 class WeChatConfigError(RuntimeError):
@@ -28,18 +44,18 @@ def _get_creds() -> tuple[str, str]:
 
 async def code_to_session(js_code: str) -> Dict[str, Any]:
     app_id, app_secret = _get_creds()
-    async with httpx.AsyncClient(timeout=8.0) as client:
-        resp = await client.get(
-            f"{WECHAT_API_BASE}/sns/jscode2session",
-            params={
-                "appid": app_id,
-                "secret": app_secret,
-                "js_code": js_code,
-                "grant_type": "authorization_code",
-            },
-        )
-        resp.raise_for_status()
-        data = resp.json()
+    client = _get_client()
+    resp = await client.get(
+        f"{WECHAT_API_BASE}/sns/jscode2session",
+        params={
+            "appid": app_id,
+            "secret": app_secret,
+            "js_code": js_code,
+            "grant_type": "authorization_code",
+        },
+    )
+    resp.raise_for_status()
+    data = resp.json()
     if data.get("errcode", 0) != 0:
-        raise RuntimeError(f"jscode2session 失败: {data}")
+        raise RuntimeError(f"jscode2session 失败: errcode={data.get('errcode')}")
     return data

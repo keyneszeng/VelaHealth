@@ -1,5 +1,7 @@
 FROM python:3.11-slim
+RUN adduser --disabled-password --gecos "" appuser
 WORKDIR /app
-RUN pip install --no-cache-dir fastapi uvicorn pydantic httpx rapidocr onnxruntime
-COPY ai_service ./ai_service
+RUN pip install --no-cache-dir "fastapi>=0.110,<1" "uvicorn>=0.29,<1" "pydantic>=2.6,<3" "httpx>=0.27,<1" rapidocr onnxruntime
+COPY --chown=appuser:appuser ai_service ./ai_service
+USER appuser
 CMD ["uvicorn", "ai_service.main:app", "--host", "0.0.0.0", "--port", "8001"]

@@ -19,11 +19,17 @@ from typing import Any, Dict, Tuple
 from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
-ORDER_SIGN_SECRET = os.environ.get("ORDER_SIGN_SECRET", "health-c-dev-hmac-secret-change-in-prod").encode("utf-8")
+_APP_ENV = os.environ.get("APP_ENV", "dev").strip().lower()
+_RAW_ORDER_SECRET = os.environ.get("ORDER_SIGN_SECRET", "").strip()
+if _APP_ENV in ("prod", "production") and (not _RAW_ORDER_SECRET or "change-in-prod" in _RAW_ORDER_SECRET):
+    raise RuntimeError("生产环境必须显式配置安全的 ORDER_SIGN_SECRET")
+ORDER_SIGN_SECRET = (_RAW_ORDER_SECRET or "health-c-dev-hmac-secret-change-in-prod").encode("utf-8")
+
+_PHONE_PEPPER = os.environ.get("PHONE_HASH_PEPPER", "").strip().encode("utf-8") or ORDER_SIGN_SECRET
 
 
 def hash_phone(phone: str) -> str:
-    return hashlib.sha256(f"phone:{phone}".encode("utf-8")).hexdigest()
+    return hmac.new(_PHONE_PEPPER, f"phone:{phone}".encode("utf-8"), hashlib.sha256).hexdigest()
 
 
 def mask_phone(phone: str) -> str:
@@ -141,7 +147,7 @@ class InMemoryGuardStore:
             if now < unlock_ts:
                 return False, "LOCKED"
             record = self._otp_codes.get(phone_hash)
-            if not record or now > record[1] or record[0] != code:
+            if not record or now > record[1] or not hmac.compare_digest(record[0], code):
                 count = self._fail_counts.get(phone_hash, 0) + 1
                 self._fail_counts[phone_hash] = count
                 if count >= 5:

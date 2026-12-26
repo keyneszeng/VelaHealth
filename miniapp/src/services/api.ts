@@ -17,6 +17,10 @@ export async function request<T>(
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
     },
   });
+  if (res.statusCode === 401 && token) {
+    Taro.removeStorageSync('auth_token');
+    void Taro.navigateTo({ url: '/pages/login/index' });
+  }
   if (res.statusCode >= 400) {
     const errMsg = (res.data as { detail?: string })?.detail || '请求失败';
     throw new Error(`${res.statusCode}: ${errMsg}`);

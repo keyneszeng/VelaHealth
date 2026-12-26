@@ -103,9 +103,15 @@ def get_current_user(authorization: Optional[str] = Header(default=None)) -> str
     t_hash = hash_token(token)
     with get_conn() as conn:
         row = conn.execute(
-            "SELECT user_id, expires_at FROM auth_sessions WHERE token_hash = ?", (t_hash,)
+            """
+            SELECT s.user_id, s.expires_at, u.status
+            FROM auth_sessions s
+            JOIN users u ON u.id = s.user_id
+            WHERE s.token_hash = ?
+            """,
+            (t_hash,),
         ).fetchone()
-    if not row or time.time() > row["expires_at"]:
+    if not row or time.time() > row["expires_at"] or row["status"] != "ACTIVE":
         raise HTTPException(status_code=401, detail="登录状态已失效，请重新登录")
     return row["user_id"]
 
@@ -166,7 +172,13 @@ def send_otp(req: OtpSendReq) -> Dict[str, Any]:
     ok, cooldown = guard_store.can_send_otp(p_hash)
     if not ok:
         raise HTTPException(status_code=429, detail=f"验证码发送过于频繁，请 {cooldown} 秒后再试")
-    # 生产环境接入短信网关；测试环境固定生成可校验码并由返回提示
+    import secrets as _secrets
+    app_env = os.environ.get("APP_ENV", "dev").strip().lower()
+    if app_env in ("prod", "production"):
+        # 生产环境生成密码学随机验证码，交由短信网关下发，严禁在响应中回显
+        code = f"{_secrets.randbelow(1000000):06d}"
+        guard_store.set_otp(p_hash, code, ttl_seconds=300, cooldown_seconds=60)
+        return {"sent": True, "cooldown_seconds": 60}
     code = "123456"
     guard_store.set_otp(p_hash, code, ttl_seconds=300, cooldown_seconds=60)
     return {"sent": True, "cooldown_seconds": 60, "dev_code": code}
@@ -186,8 +198,10 @@ def verify_otp(req: OtpVerifyReq) -> Dict[str, Any]:
     expires_at = time.time() + 30 * 86400  # Token 30 天
 
     with get_conn() as conn:
-        user = conn.execute("SELECT id FROM users WHERE phone_hash = ?", (p_hash,)).fetchone()
+        user = conn.execute("SELECT id, status FROM users WHERE phone_hash = ?", (p_hash,)).fetchone()
         if user:
+            if user["status"] != "ACTIVE":
+                raise HTTPException(status_code=403, detail="该账号已注销或被停用，无法重新登录")
             user_id = user["id"]
         else:
             user_id = str(uuid.uuid4())
@@ -245,16 +259,18 @@ def record_consent(
 
 # ===================== 3. C1 报告指标两段流 & C6c 空档案引导 =====================
 class ReportIngestReq(BaseModel):
-    object_key: str
-    raw_ocr_text: str
+    object_key: str = Field(min_length=1, max_length=256)
+    raw_ocr_text: str = Field(min_length=1, max_length=50000)
 
 
 class ReportConfirmReq(BaseModel):
-    draft_ids: List[str]
+    draft_ids: List[str] = Field(min_length=1, max_length=100)
 
 
 @app.post("/api/reports/ingest")
 def ingest_report(req: ReportIngestReq, user_id: str = Depends(get_current_user)) -> Dict[str, Any]:
+    if ".." in req.object_key or req.object_key.startswith(("/", "\\")):
+        raise HTTPException(status_code=400, detail="非法的对象存储路径 object_key")
     require_consent(user_id, "REPORT_UPLOAD")
     report_id = str(uuid.uuid4())
     extracted = ingestion_svc.extract_indicators(req.raw_ocr_text)
@@ -385,7 +401,9 @@ class AssessmentReq(BaseModel):
 def submit_assessment(req: AssessmentReq, user_id: str = Depends(get_current_user)) -> Dict[str, Any]:
     if req.scale_code not in {"PHQ-9", "GAD-7", "ADL", "MMSE"}:
         raise HTTPException(status_code=400, detail="不支持的量表编码")
-    score = sum(max(0, a) for a in req.answers)
+    if len(req.answers) == 0 or len(req.answers) > 30 or any(a < 0 or a > 5 for a in req.answers):
+        raise HTTPException(status_code=400, detail="量表答案数量（1-30）或单项分值（0-5）超出合法范围")
+    score = sum(req.answers)
     if score >= 15:
         level = "RED"
     elif score >= 10:
@@ -454,6 +472,8 @@ def confirm_plan(plan_id: str, user_id: str = Depends(get_current_user)) -> Dict
         ).fetchone()
         if not plan:
             raise HTTPException(status_code=404, detail="方案不存在")
+        if plan["status"] != "DRAFT":
+            return {"plan_id": plan_id, "status": plan["status"], "journey_nodes_created": 0, "idempotent": True}
         conn.execute(
             "UPDATE care_plan_instances SET status = 'ACTIVE', confirmed_at = ? WHERE id = ?",
             (now_iso(), plan_id),
@@ -771,6 +791,11 @@ class EduProgressReq(BaseModel):
 @app.post("/api/education/{content_id}/progress")
 def update_edu_progress(content_id: str, req: EduProgressReq, user_id: str = Depends(get_current_user)) -> Dict[str, Any]:
     with get_conn() as conn:
+        edu = conn.execute(
+            "SELECT review_status FROM education_contents WHERE id = ?", (content_id,)
+        ).fetchone()
+        if not edu or edu["review_status"] != "PUBLISHED":
+            raise HTTPException(status_code=403, detail="内容尚未通过审核发布，无法记录进度")
         conn.execute(
             """
             INSERT INTO education_progress (user_id, content_id, progress_pct, updated_at)
@@ -901,6 +926,7 @@ async def send_chat_message(session_id: str, req: ChatMessageReq, user_id: str =
                     "source_type": "SYSTEM",
                 }
 
+    require_consent(user_id, "AI_CHAT")
     # 在锁外执行异步 HTTP 调用，避免网络 IO 阻塞事件循环或线程池
     matched_tpl = _match_published_prompt_template(req.content)
     ai_url = os.environ.get("AI_SERVICE_URL", "").strip().rstrip("/")
@@ -1054,6 +1080,7 @@ async def send_chat_message_stream(session_id: str, req: ChatMessageReq, user_id
                     })
                 return StreamingResponse(_hr_gen(), media_type="text/event-stream")
 
+    require_consent(user_id, "AI_CHAT")
     matched_tpl = _match_published_prompt_template(req.content)
     ai_url = os.environ.get("AI_SERVICE_URL", "").strip().rstrip("/")
 
@@ -1174,6 +1201,8 @@ class ShareAttrReq(BaseModel):
 
 @app.post("/api/share/attribute")
 def attribute_share(req: ShareAttrReq, user_id: str = Depends(get_current_user)) -> Dict[str, Any]:
+    if req.referrer_id == user_id:
+        raise HTTPException(status_code=400, detail="禁止自归因绑定")
     with get_conn() as conn:
         try:
             conn.execute(
@@ -1190,7 +1219,7 @@ def attribute_share(req: ShareAttrReq, user_id: str = Depends(get_current_user))
 
 # ===================== 11. C6a 主动触达频控 & 快捷打卡 =====================
 class PushCardReq(BaseModel):
-    push_type: str  # WATER / BP / GLU
+    push_type: str = Field(pattern="^(WATER|BP|GLU)$")
 
 
 @app.post("/api/push/send-checkin-card")
@@ -1221,11 +1250,14 @@ class WeRunSyncReq(BaseModel):
 
 @app.post("/api/werun/sync")
 def sync_werun(req: WeRunSyncReq, user_id: str = Depends(get_current_user)) -> Dict[str, Any]:
+    app_env = os.environ.get("APP_ENV", "dev").strip().lower()
+    if app_env in ("prod", "production"):
+        raise HTTPException(status_code=400, detail="生产环境禁止前端透传 session_key，请改用 js_code 服务端换取")
     require_consent(user_id, "WERUN")
     try:
         decrypted = decrypt_werun_data(req.session_key_b64, req.encrypted_data_b64, req.iv_b64)
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"微信运动数据解密失败: {exc}") from exc
+        raise HTTPException(status_code=400, detail="微信运动数据解密失败，请重新授权后重试") from exc
 
     step_list = decrypted.get("stepInfoList", [])[-31:]
     synced = 0
@@ -1279,14 +1311,29 @@ def export_account_data(user_id: str = Depends(get_current_user)) -> Dict[str, A
         logs = [
             dict(r) for r in conn.execute("SELECT * FROM daily_logs WHERE user_id = ?", (user_id,)).fetchall()
         ]
+        devices = [
+            dict(r) for r in conn.execute("SELECT * FROM hardware_devices WHERE user_id = ?", (user_id,)).fetchall()
+        ]
+        readings = [
+            dict(r) for r in conn.execute("SELECT * FROM device_readings WHERE user_id = ?", (user_id,)).fetchall()
+        ]
+        orders = [
+            dict(r) for r in conn.execute("SELECT id, package_id, amount_cents, auto_renew, status, created_at FROM service_orders WHERE user_id = ?", (user_id,)).fetchall()
+        ]
     return {
         "user_id": user_id,
         "indicator_count": len(indicators),
         "consent_count": len(consents),
         "log_count": len(logs),
+        "device_count": len(devices),
+        "reading_count": len(readings),
+        "order_count": len(orders),
         "indicators": indicators,
         "consents": consents,
         "daily_logs": logs,
+        "hardware_devices": devices,
+        "device_readings": readings,
+        "service_orders": orders,
     }
 
 
@@ -1295,6 +1342,7 @@ def delete_account(user_id: str = Depends(get_current_user)) -> Dict[str, Any]:
     with get_conn() as conn:
         conn.execute("UPDATE users SET status = 'DELETED' WHERE id = ?", (user_id,))
         conn.execute("DELETE FROM auth_sessions WHERE user_id = ?", (user_id,))
+        conn.execute("UPDATE hardware_devices SET bind_status = 'UNBOUND' WHERE user_id = ?", (user_id,))
     return {"deleted": True}
 
 
@@ -1370,8 +1418,15 @@ class FamilyBindReq(BaseModel):
 
 @app.post("/api/family/bind")
 def bind_family(req: FamilyBindReq, user_id: str = Depends(get_current_user)) -> Dict[str, Any]:
-    """5.2 亲情账户：档案/指标/计划随访可单独勾选授权。"""
+    """5.2 亲情账户：档案/指标/计划随访可单独勾选授权（禁自绑、校验受托方存在）。"""
+    if req.delegate_user_id == user_id:
+        raise HTTPException(status_code=400, detail="不能将亲情授权绑定给自己")
     with get_conn() as conn:
+        target = conn.execute(
+            "SELECT id, status FROM users WHERE id = ?", (req.delegate_user_id,)
+        ).fetchone()
+        if not target or target["status"] != "ACTIVE":
+            raise HTTPException(status_code=404, detail="目标亲情账户不存在或已注销")
         conn.execute(
             """
             INSERT INTO family_authorizations
@@ -1417,8 +1472,8 @@ def list_family(user_id: str = Depends(get_current_user)) -> Dict[str, Any]:
 
 
 class AgentReplyReq(BaseModel):
-    agent_id: str
-    content: str
+    agent_id: Optional[str] = None
+    content: str = Field(min_length=1, max_length=2000)
 
 
 @app.post("/api/chat/sessions/{session_id}/agent-reply")
@@ -1437,7 +1492,7 @@ def agent_reply(
                 raise HTTPException(status_code=404, detail="会话不存在")
             conn.execute(
                 "UPDATE chat_sessions SET state = 'HUMAN_ACTIVE', agent_id = ?, updated_at = ? WHERE id = ?",
-                (req.agent_id, now_iso(), session_id),
+                (admin["admin_id"], now_iso(), session_id),
             )
             mid = str(uuid.uuid4())
             conn.execute(
@@ -1538,7 +1593,27 @@ import hashlib
 
 
 def _hash_admin_pw(pw: str) -> str:
-    return hashlib.pbkdf2_hmac("sha256", pw.encode("utf-8"), b"health-c-admin-salt-v1", 100000).hex()
+    import secrets as _secrets
+    salt = _secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", pw.encode("utf-8"), salt, 100000).hex()
+    return f"pbkdf2_sha256${salt.hex()}${digest}"
+
+
+def _verify_admin_pw(pw: str, stored_hash: str) -> bool:
+    if stored_hash.startswith("pbkdf2_sha256$"):
+        parts = stored_hash.split("$", 2)
+        if len(parts) != 3:
+            return False
+        _, salt_hex, expected_hex = parts
+        try:
+            salt = bytes.fromhex(salt_hex)
+        except ValueError:
+            return False
+        computed = hashlib.pbkdf2_hmac("sha256", pw.encode("utf-8"), salt, 100000).hex()
+        return hmac.compare_digest(expected_hex, computed)
+    # 兼容迁移前旧库固定盐格式
+    legacy = hashlib.pbkdf2_hmac("sha256", pw.encode("utf-8"), b"health-c-admin-salt-v1", 100000).hex()
+    return hmac.compare_digest(stored_hash, legacy)
 
 
 def _verify_admin_token(authorization: Optional[str], allowed_roles: set[str]) -> Dict[str, Any]:
@@ -1624,7 +1699,7 @@ def admin_login(req: AdminLoginReq, request: Request) -> Dict[str, Any]:
             "SELECT id, username, password_hash, role, team_id, status FROM admin_users WHERE username = ?",
             (req.username,),
         ).fetchone()
-        pw_ok = bool(user and user["status"] == "ACTIVE" and hmac.compare_digest(user["password_hash"], _hash_admin_pw(req.password)))
+        pw_ok = bool(user and user["status"] == "ACTIVE" and _verify_admin_pw(req.password, user["password_hash"]))
         if not pw_ok:
             with _admin_fail_lock:
                 cnt = _admin_fails.get(fail_key, 0) + 1
@@ -1642,6 +1717,15 @@ def admin_login(req: AdminLoginReq, request: Request) -> Dict[str, Any]:
             "INSERT INTO admin_sessions (token_hash, admin_id, role, expires_at, created_at) VALUES (?, ?, ?, ?, ?)",
             (hash_token(token), user["id"], user["role"], expires_at, now_iso()),
         )
+    _write_audit(
+        {"admin_id": user["id"], "role": user["role"]},
+        "ADMIN_LOGIN_SUCCESS",
+        "ADMIN_USER",
+        user["id"],
+        None,
+        {"username": user["username"]},
+        request,
+    )
     return {
         "token": token,
         "admin_id": user["id"],
@@ -2133,11 +2217,39 @@ def list_hardware_devices(user_id: str = Depends(get_current_user)) -> Dict[str,
     return {"devices": [dict(r) for r in rows]}
 
 
+_DEVICE_METRIC_BOUNDS: Dict[str, Tuple[float, float]] = {
+    "SBP": (30.0, 300.0),
+    "DBP": (20.0, 200.0),
+    "HR": (20.0, 250.0),
+    "FPG": (0.5, 45.0),
+    "SPO2": (50.0, 100.0),
+    "BMI": (8.0, 80.0),
+    "WEIGHT": (2.0, 350.0),
+}
+_device_sync_lock = threading.Lock()
+_device_sync_history: Dict[str, List[float]] = {}
+
+
 @app.post("/api/devices/sync")
 def sync_hardware_device_reading(req: DeviceSyncReq, user_id: str = Depends(get_current_user)) -> Dict[str, Any]:
     require_consent(user_id, "HEALTH_PROFILE")
     if not req.metrics:
         raise HTTPException(status_code=400, detail="设备读数 metrics 不能为空")
+    if len(req.metrics) > 20:
+        raise HTTPException(status_code=400, detail="单次设备读数指标数量超过上限（最多 20 项）")
+    for k, v in req.metrics.items():
+        if k in _DEVICE_METRIC_BOUNDS:
+            lo, hi = _DEVICE_METRIC_BOUNDS[k]
+            if v < lo or v > hi:
+                raise HTTPException(status_code=400, detail=f"指标 {k} 数值 {v} 超出合理生理范围 [{lo}, {hi}]")
+    now_ts = time.time()
+    rl_key = f"{user_id}:{req.device_id}"
+    with _device_sync_lock:
+        recent = [t for t in _device_sync_history.get(rl_key, []) if now_ts - t < 60.0]
+        if len(recent) >= 6:
+            raise HTTPException(status_code=429, detail="设备数据同步过于频繁，请 1 分钟后再试")
+        recent.append(now_ts)
+        _device_sync_history[rl_key] = recent
     now = now_iso()
     measured_at = req.measured_at or now
     escalation_tasks: List[Dict[str, Any]] = []

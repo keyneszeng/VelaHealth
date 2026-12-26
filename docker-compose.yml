@@ -5,9 +5,8 @@ services:
     environment:
       POSTGRES_DB: health_c
       POSTGRES_USER: health_c
-      POSTGRES_PASSWORD: change_me
-    ports:
-      - "5432:5432"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}"
+    # 安全加固：不直接暴露到宿主机公网接口，仅 Docker 内网可达
     volumes:
       - ./db/schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
       - pgdata:/var/lib/postgresql/data
@@ -20,9 +19,8 @@ services:
   redis:
     image: redis:7-alpine
     container_name: vela-health-redis
-    ports:
-      - "6379:6379"
-    command: ["redis-server", "--appendonly", "yes"]
+    # 安全加固：开启密码认证，不暴露宿主机端口
+    command: ["sh", "-c", "redis-server --appendonly yes --requirepass \"${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}\""]
 
   # 本地部署 Qwen 推理服务（默认走 GPU profile，按需启动：docker compose --profile local-ai up -d）
   qwen:
@@ -36,8 +34,6 @@ services:
       - "8002"
       - --dtype
       - auto
-    ports:
-      - "8002:8002"
     volumes:
       - model_cache:/root/.cache/huggingface
 
@@ -46,8 +42,6 @@ services:
     image: paddlepaddle/paddleocr:latest
     container_name: vela-health-paddleocr
     profiles: ["paddle-ocr"]
-    ports:
-      - "8866:8866"
 
   ai_service:
     build:
@@ -55,31 +49,31 @@ services:
       dockerfile: Dockerfile.ai
     container_name: vela-health-ai-gateway
     environment:
-      APP_ENV: staging
+      APP_ENV: "${APP_ENV:-production}"
       LLM_MODE: local_qwen
       LLM_BASE_URL: http://qwen:8002/v1
       LLM_MODEL: Qwen/Qwen2.5-7B-Instruct
       LLM_MAX_CONCURRENCY: "16"
       LLM_QUEUE_TIMEOUT_S: "5.0"
-      INTERNAL_AI_API_KEY: "${INTERNAL_AI_API_KEY:-}"
+      INTERNAL_AI_API_KEY: "${INTERNAL_AI_API_KEY:?set INTERNAL_AI_API_KEY in .env}"
       # RapidOCR（ONNX Runtime CPU）已内嵌在 ai_service 容器内，GPU 显存全留给本地 Qwen
       OCR_MODE: local_rapidocr
       OCR_SERVICE_URL: http://paddleocr:8866/predict/ocr_system
-    ports:
-      - "8001:8001"
-    # 安全硬隔离：AI 网关不挂载数据库凭证，无权直写主业务库
+    # 安全硬隔离：仅内网可达、不挂载数据库凭证，无权直写主业务库
 
   backend:
     build:
       context: .
       dockerfile: Dockerfile.backend
     container_name: vela-health-backend
+    # 启动前请先复制 .env.example 为 .env 并填入真实密钥
     env_file:
-      - .env.example
+      - .env
     environment:
       AI_SERVICE_URL: http://ai_service:8001
+    # 仅绑定本地回环接口，建议前置 Nginx/反代统一终结 HTTPS (443)
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     depends_on:
       postgres:
         condition: service_healthy

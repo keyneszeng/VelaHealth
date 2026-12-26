@@ -47,12 +47,16 @@ async def _ai_security_middleware(request: Request, call_next):
     cl = request.headers.get("content-length")
     if cl and cl.isdigit() and int(cl) > MAX_BODY_BYTES:
         return JSONResponse(status_code=413, content={"detail": "请求体超过安全上限"})
-    # 若配置 INTERNAL_AI_API_KEY，强制校验内网零信任密钥（防 VPC 横向调用）
+    # 生产环境强制 Fail-Closed：未配置 INTERNAL_AI_API_KEY 一律拒绝 /v1/ 调用
     expected_key = os.environ.get("INTERNAL_AI_API_KEY", "").strip()
-    if expected_key and request.url.path.startswith("/v1/"):
-        got_key = request.headers.get("x-internal-api-key", "")
-        if not hmac.compare_digest(expected_key, got_key):
-            return JSONResponse(status_code=401, content={"detail": "无效的内部 AI 网关密钥"})
+    app_env = os.environ.get("APP_ENV", "dev").strip().lower()
+    if request.url.path.startswith("/v1/"):
+        if app_env in ("prod", "production") and not expected_key:
+            return JSONResponse(status_code=503, content={"detail": "AI 网关未配置内部通信密钥，拒绝服务"})
+        if expected_key:
+            got_key = request.headers.get("x-internal-api-key", "")
+            if not hmac.compare_digest(expected_key, got_key):
+                return JSONResponse(status_code=401, content={"detail": "无效的内部 AI 网关密钥"})
     resp = await call_next(request)
     resp.headers["X-Content-Type-Options"] = "nosniff"
     resp.headers["X-Frame-Options"] = "DENY"

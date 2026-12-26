@@ -62,9 +62,10 @@ class LocalQwenClient:
     ) -> None:
         self.base_url = (base_url or os.environ.get("LLM_BASE_URL", "http://qwen:8002/v1")).rstrip("/")
         self.model = model or os.environ.get("LLM_MODEL", "Qwen/Qwen2.5-7B-Instruct")
-        self.api_key = api_key or os.environ.get("LLM_API_KEY", "local-qwen")
+        self.api_key = (api_key if api_key is not None else os.environ.get("LLM_API_KEY", "")).strip()
         self.timeout_s = timeout_s
         self.max_connections = max_connections
+        self._client: Optional[httpx.AsyncClient] = None
 
     def _build_payload(
         self,
@@ -91,7 +92,16 @@ class LocalQwenClient:
         }
 
     def _headers(self) -> dict:
-        return {"Authorization": f"Bearer {self.api_key}"}
+        return {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(timeout=self.timeout_s, limits=self._limits())
+        return self._client
+
+    async def aclose(self) -> None:
+        if self._client is not None and not self._client.is_closed:
+            await self._client.aclose()
 
     def _limits(self) -> httpx.Limits:
         return httpx.Limits(
@@ -113,7 +123,8 @@ class LocalQwenClient:
             output_template=output_template,
             stream=False,
         )
-        async with httpx.AsyncClient(timeout=self.timeout_s, limits=self._limits()) as client:
+        client = self._get_client()
+        if True:
             resp = await client.post(
                 f"{self.base_url}/chat/completions",
                 json=payload,

@@ -26,7 +26,7 @@ class StructIngestionService:
         results: List[Dict[str, Any]] = []
         seen_codes = set()
 
-        for line_idx, line in enumerate(raw_ocr_text.splitlines()):
+        for line_idx, line in enumerate(raw_ocr_text[:50000].splitlines()):
             line = line.strip()
             if not line:
                 continue

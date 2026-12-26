@@ -17,7 +17,38 @@ import httpx
 
 
 
-MAX_IMAGE_BYTES = 6 * 1024 * 1024  # 6 MB 上限，防 decompression bomb / OOM
+MAX_IMAGE_BYTES = 6 * 1024 * 1024  # 6 MB 上限，防 OOM
+MAX_IMAGE_DIM = 5000
+MAX_IMAGE_PIXELS = 20_000_000
+
+
+def _extract_image_dimensions(img_bytes: bytes) -> Optional[tuple[int, int]]:
+    import struct
+    if img_bytes.startswith(b"\x89PNG\r\n\x1a\n") and len(img_bytes) >= 24:
+        w, h = struct.unpack(">II", img_bytes[16:24])
+        return (w, h)
+    if img_bytes.startswith((b"GIF87a", b"GIF89a")) and len(img_bytes) >= 10:
+        w, h = struct.unpack("<HH", img_bytes[6:10])
+        return (w, h)
+    if img_bytes.startswith(b"\xff\xd8\xff"):
+        i = 2
+        n = len(img_bytes)
+        while i + 9 < n:
+            if img_bytes[i] != 0xFF:
+                i += 1
+                continue
+            marker = img_bytes[i + 1]
+            i += 2
+            if marker in (0xC0, 0xC1, 0xC2):
+                h, w = struct.unpack(">HH", img_bytes[i + 3:i + 7])
+                return (w, h)
+            if i + 2 > n:
+                break
+            seg_len = struct.unpack(">H", img_bytes[i:i + 2])[0]
+            if seg_len < 2:
+                break
+            i += seg_len
+    return None
 
 
 def _validate_image_bytes(img_bytes: bytes) -> None:
@@ -35,6 +66,11 @@ def _validate_image_bytes(img_bytes: bytes) -> None:
     )
     if not valid:
         raise ValueError("不支持的图片格式（仅接受 JPEG/PNG/GIF/WEBP）")
+    dims = _extract_image_dimensions(img_bytes)
+    if dims is not None:
+        w, h = dims
+        if w <= 0 or h <= 0 or w > MAX_IMAGE_DIM or h > MAX_IMAGE_DIM or w * h > MAX_IMAGE_PIXELS:
+            raise ValueError(f"图片分辨率超过安全上限（单边≤{MAX_IMAGE_DIM}，总像素≤{MAX_IMAGE_PIXELS}）")
 
 
 def group_lines_by_row(lines: List[Dict[str, Any]], y_tol: float = 14.0) -> List[Dict[str, Any]]:
