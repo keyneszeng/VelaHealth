@@ -1,0 +1,93 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: vela-health-postgres
+    environment:
+      POSTGRES_DB: health_c
+      POSTGRES_USER: health_c
+      POSTGRES_PASSWORD: change_me
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./db/schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U health_c"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: vela-health-redis
+    ports:
+      - "6379:6379"
+    command: ["redis-server", "--appendonly", "yes"]
+
+  # 本地部署 Qwen 推理服务（默认走 GPU profile，按需启动：docker compose --profile local-ai up -d）
+  qwen:
+    image: vllm/vllm-openai:latest
+    container_name: vela-health-qwen
+    profiles: ["local-ai"]
+    command:
+      - --model
+      - Qwen/Qwen2.5-7B-Instruct
+      - --port
+      - "8002"
+      - --dtype
+      - auto
+    ports:
+      - "8002:8002"
+    volumes:
+      - model_cache:/root/.cache/huggingface
+
+  # 可选备选：PaddleOCR 独立服务（仅在 OCR_MODE=local_paddleocr 时启动：docker compose --profile paddle-ocr up -d）
+  paddleocr:
+    image: paddlepaddle/paddleocr:latest
+    container_name: vela-health-paddleocr
+    profiles: ["paddle-ocr"]
+    ports:
+      - "8866:8866"
+
+  ai_service:
+    build:
+      context: .
+      dockerfile: Dockerfile.ai
+    container_name: vela-health-ai-gateway
+    environment:
+      APP_ENV: staging
+      LLM_MODE: local_qwen
+      LLM_BASE_URL: http://qwen:8002/v1
+      LLM_MODEL: Qwen/Qwen2.5-7B-Instruct
+      LLM_MAX_CONCURRENCY: "16"
+      LLM_QUEUE_TIMEOUT_S: "5.0"
+      INTERNAL_AI_API_KEY: "${INTERNAL_AI_API_KEY:-}"
+      # RapidOCR（ONNX Runtime CPU）已内嵌在 ai_service 容器内，GPU 显存全留给本地 Qwen
+      OCR_MODE: local_rapidocr
+      OCR_SERVICE_URL: http://paddleocr:8866/predict/ocr_system
+    ports:
+      - "8001:8001"
+    # 安全硬隔离：AI 网关不挂载数据库凭证，无权直写主业务库
+
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    container_name: vela-health-backend
+    env_file:
+      - .env.example
+    environment:
+      AI_SERVICE_URL: http://ai_service:8001
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+      ai_service:
+        condition: service_started
+
+volumes:
+  pgdata:
+  model_cache:

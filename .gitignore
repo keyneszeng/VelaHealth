@@ -1,0 +1,27 @@
+# 环境变量与密钥（严禁提交）
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 运行时数据库与缓存
+*.db
+*.sqlite
+*.sqlite3
+*.log
+
+# 前端构建产物与依赖
+node_modules/
+dist/
+.miniapp/
+.vite/
+
+# 系统文件
+.DS_Store
+Thumbs.db
